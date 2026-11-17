@@ -1,0 +1,84 @@
+name: Preview Moodle deadlines
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 12 * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: moodle-deadline-preview
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.event.repository.private == true && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install browser
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install playwright==1.56.0
+          .venv/bin/python -m playwright install --with-deps chromium
+      - name: Restore previous deadline snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          previous_run="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?name=moodle-deadlines-v1&per_page=100" \
+            --jq ".artifacts[] | select(.expired == false and .workflow_run.id < $GITHUB_RUN_ID and .workflow_run.head_branch == \"$GITHUB_REF_NAME\") | .workflow_run.id" \
+            | sort -nr | sed -n '1p')"
+          if [ -n "$previous_run" ]; then
+            gh run download "$previous_run" --repo "$GITHUB_REPOSITORY" --name moodle-deadlines-v1 --dir previous-deadline
+            test -s previous-deadline/deadline-snapshot.json
+          fi
+      - name: Read weekly SPbPU timetable
+        env:
+          ABSURD_SCHEDULE_CURRENT: ruz-schedule.json
+          RUZ_GROUP_NAME: ${{ vars.RUZ_GROUP_NAME }}
+          RUZ_GROUP_URL: ${{ vars.RUZ_GROUP_URL }}
+        run: .venv/bin/python ruz_schedule.py
+      - name: Read Moodle deadlines
+        env:
+          DEADLINE_PREVIOUS: previous-deadline/deadline-snapshot.json
+          DEADLINE_CURRENT: deadline-snapshot.json
+          SDO_IBSIB_USERNAME: ${{ secrets.SDO_USERNAME }}
+          SDO_IBSIB_PASSWORD: ${{ secrets.SDO_PASSWORD }}
+          SDO_LMS_USERNAME: ${{ secrets.SDO_USERNAME }}
+          SDO_LMS_PASSWORD: ${{ secrets.SDO_PASSWORD }}
+          SDO_HUM_USERNAME: ${{ secrets.SDO_USERNAME }}
+          SDO_HUM_PASSWORD: ${{ secrets.SDO_PASSWORD }}
+        run: .venv/bin/python deadline_preview.py
+      - name: Save deadline snapshot
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: moodle-deadlines-v1
+          path: deadline-snapshot.json
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+      - name: Sync deadlines and timetable to Absurd
+        if: ${{ !cancelled() }}
+        env:
+          ABSURD_OWNER_UID: ${{ secrets.ABSURD_OWNER_UID }}
+          ABSURD_BOT_REFRESH_TOKEN: ${{ secrets.ABSURD_BOT_REFRESH_TOKEN }}
+        run: |
+          if [ -z "$ABSURD_OWNER_UID" ] && [ -z "$ABSURD_BOT_REFRESH_TOKEN" ]; then
+            echo "Absurd sync isn't configured."
+            exit 0
+          fi
+          test -n "$ABSURD_OWNER_UID"
+          test -n "$ABSURD_BOT_REFRESH_TOKEN"
+          if [ ! -f deadline-snapshot.json ] && [ ! -f ruz-schedule.json ]; then
+            echo "No successful source snapshot to sync."
+            exit 0
+          fi
+          .venv/bin/python absurd_sync.py publish deadline-snapshot.json --schedule ruz-schedule.json
+
+
