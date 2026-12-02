@@ -20,7 +20,19 @@ COURSES = {
 ACTIVITY_PATH = re.compile(r"/mod/(assign|quiz)/view\.php")
 DUE = {
     "assign": re.compile(r"^(?:Срок сдачи|Due(?: date)?)\s*:\s*(.+)$", re.I | re.M),
-    "quiz": re.compile(r"^(?:Закрывается|Closes?)\s*:\s*(.+)$", re.I | re.M),
+    "quiz": re.compile(r"^(?:Закрывается|Закрыт[оа]?|Closes?|Closed)\s*:\s*(.+)$", re.I | re.M),
+}
+OPENING = {
+    "assign": re.compile(
+        r"^(?:Открыто(?: с)?|Открывается|Открытие(?: задания)?|Начало при[её]ма (?:ответов|работ)|"
+        r"(?:Разрешить )?отправк[ау] (?:ответов )?с|Ответы принимаются с|Allow submissions from|"
+        r"Submissions? (?:open(?:ed)?|start(?:ed)?)|(?:Assignment )?Open(?:s|ed)?)\s*:\s*(.+)$",
+        re.I | re.M,
+    ),
+    "quiz": re.compile(
+        r"^(?:Открывается|Открыт[оа]?|Открытие(?: теста)?|Начало тестирования|"
+        r"(?:Quiz )?Open(?:s|ed)?)\s*:\s*(.+)$", re.I | re.M,
+    ),
 }
 SUBMISSION = re.compile(
     r"^(?:Состояние ответа на задание|Статус отправки|Submission status)"
@@ -131,7 +143,7 @@ def discover_courses(page):
                 const fetchCourses = async () => {
                     const ajax = await new Promise((resolve, reject) =>
                         window.require(['core/ajax'], resolve, reject));
-                    const ids = new Set();
+                    const courses = new Map();
                     let offset = 0;
                     for (let pageNumber = 0; pageNumber < 100; pageNumber++) {
                         const result = await ajax.call([{
@@ -142,14 +154,14 @@ def discover_courses(page):
                             return null;
                         }
                         if (!result.courses.length) {
-                            return [...ids];
+                            return Object.fromEntries(courses);
                         }
                         if (result.nextoffset <= offset) {
                             return null;
                         }
                         for (const course of result.courses) {
                             if (!Number.isInteger(course.id) || course.id < 1) return null;
-                            ids.add(course.id);
+                            courses.set(course.id, course.fullname || course.displayname || '');
                         }
                         offset = result.nextoffset;
                     }
@@ -172,7 +184,7 @@ def scan(page, name, host, output, snapshot):
     errors = []
     enrolled = discover_courses(page)
     known = set(COURSES[name])
-    found = set(enrolled or [])
+    found = {int(course) for course in (enrolled or {})}
     print(f"{name}: COURSES_DISCOVERED={len(found)} NEW_COURSES={len(found - known)}"
           if enrolled is not None else f"{name}: COURSE_DISCOVERY_UNAVAILABLE", flush=True)
     if enrolled is None:
@@ -184,23 +196,28 @@ def scan(page, name, host, output, snapshot):
         if problem:
             errors.append(f"course #{course}: {problem}")
             continue
+        subject = (enrolled or {}).get(str(course), "")
+        if not subject:
+            heading = page.locator("#page-header h1").first
+            subject = heading.inner_text() if heading.count() else ""
+        subject = " ".join(subject.split())[:240]
         for href in page.locator("a[href]").evaluate_all("(links) => links.map(a => a.href)"):
             link = urlsplit(href)
             match = ACTIVITY_PATH.fullmatch(link.path)
             ids = parse_qs(link.query).get("id", [])
             if link.scheme == "https" and link.netloc == host and match and len(ids) == 1:
                 if re.fullmatch(r"[0-9]+", ids[0]):
-                    activities[ids[0]] = (match[1], link.path)
+                    activities[ids[0]] = (match[1], link.path, subject)
 
     rows = []
     inaccessible = []
     unknown = 0
     excluded = 0
-    for activity_id, (kind, path) in sorted(activities.items(), key=lambda pair: int(pair[0])):
+    for activity_id, (kind, path, subject) in sorted(activities.items(), key=lambda pair: int(pair[0])):
         url = f"{origin}{path}?id={activity_id}"
         key = f"{host}:{activity_id}"
-        item = {"label": f"{kind} #{activity_id}", "url": url,
-                "deadline": None, "status": "unknown"}
+        item = {"label": f"{kind} #{activity_id}", "url": url, "subject": subject,
+                "deadline": None, "opening": None, "status": "unknown"}
         problem = read_page(page, url, path)
         if problem == "LOGIN_REQUIRED":
             return problem
@@ -222,6 +239,12 @@ def scan(page, name, host, output, snapshot):
             if title:
                 item["label"] = title[:240]
         body = main.inner_text()
+        date_text = "\n".join(
+            page.locator('.activity-dates, [data-region="activity-dates"]').all_inner_texts()
+        ) + "\n" + body
+        opening = OPENING[kind].search(date_text)
+        if opening:
+            item["opening"] = opening[1].strip()
         submission = SUBMISSION.search(body) if kind == "assign" else None
         assignment_done = submission and SUBMITTED.fullmatch(submission[1].strip())
         quiz_done = kind == "quiz" and QUIZ_ATTEMPTS.search(body) and QUIZ_FINISHED.search(body)
@@ -230,7 +253,7 @@ def scan(page, name, host, output, snapshot):
             snapshot[key] = item
             excluded += 1
             continue
-        due = DUE[kind].search(body)
+        due = DUE[kind].search(date_text)
         deadline = due[1].strip() if due else ""
         if re.fullmatch(r"[\w,. /:\-]+", deadline) and re.search(r"\d{1,2}:\d{2}", deadline):
             item["deadline"] = deadline
@@ -257,6 +280,21 @@ def scan(page, name, host, output, snapshot):
     return "SCAN_INCOMPLETE" if errors or len(activities) == len(inaccessible) else "SCAN_COMPLETE"
 
 
+def read_grades(page, host):
+    path = "/grade/report/overview/index.php"
+    if read_page(page, f"https://{host}{path}", path):
+        return None
+    table = page.locator("#overview-grade")
+    if not table.count():
+        report = page.locator("body#page-grade-report-overview-index")
+        return [] if report.count() and not report.locator(".alert-danger, .notifyproblem").count() else None
+    return table.locator("tbody tr").evaluate_all("""rows => rows.flatMap(row => {
+        const subject = row.querySelector('td.c0')?.innerText.trim();
+        const grade = row.querySelector('td.c1')?.innerText.trim();
+        return subject && grade ? [{ subject: subject.slice(0, 240), grade: grade.slice(0, 80) }] : [];
+    })""")
+
+
 def main():
     output = [
         "# Предпросмотр дедлайнов СПбПУ", "",
@@ -264,19 +302,31 @@ def main():
     ]
     failed = False
     snapshot = {}
+    grades_path = os.getenv("ABSURD_GRADES_CURRENT")
+    partial_path = os.getenv("ABSURD_DEADLINES_PARTIAL")
+    grades = {}
     trigger = os.getenv("GITHUB_EVENT_NAME", "local")
     print(f"TRIGGER: {trigger}", flush=True)
     output.extend([f"Тип запуска GitHub Actions: `{trigger}`.", ""])
     with sync_playwright() as playwright, playwright.chromium.launch() as browser:
         for name, host in PORTALS.items():
             portal_output, portal_snapshot = [], {}
+
+            def read_portal(page, key, domain):
+                result = scan(page, key, domain, portal_output, portal_snapshot)
+                if grades_path and result != "LOGIN_REQUIRED":
+                    try:
+                        rows = read_grades(page, domain)
+                        if rows is not None:
+                            grades[key] = rows
+                    except Error:
+                        pass
+                return result
+
             for attempt in range(2):
                 portal_output.clear()
                 portal_snapshot.clear()
-                result = check(
-                    browser, name, host,
-                    lambda page, key, domain: scan(page, key, domain, portal_output, portal_snapshot),
-                )
+                result = check(browser, name, host, read_portal)
                 if result != "LOGIN_REQUIRED" or attempt == 1:
                     break
                 print(f"{name}: SESSION_EXPIRED_RETRY", flush=True)
@@ -285,6 +335,10 @@ def main():
             print(f"{name}: {result}", flush=True)
             output.append(f"{name}: {result}\n")
             failed |= result != "SCAN_COMPLETE"
+    if grades_path and grades:
+        Path(grades_path).write_text(json.dumps(grades, ensure_ascii=False), encoding="utf-8")
+    if partial_path and snapshot:
+        Path(partial_path).write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
     if not failed:
         prior_path = os.getenv("DEADLINE_PREVIOUS")
         current_path = os.getenv("DEADLINE_CURRENT")
@@ -306,4 +360,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
