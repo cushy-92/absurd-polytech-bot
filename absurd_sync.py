@@ -32,6 +32,7 @@ MONTH = {
     name: index for index, names in enumerate(MONTHS, start=1) for name in names.split()
 }
 SCHEDULE_KEY = "$ruz-schedule"
+GRADES_KEY = "$sdo-grades"
 
 
 def parse_deadline(text):
@@ -71,19 +72,29 @@ def merge(snapshot, previous):
         if not match or key != f"{match['host']}:{match['id']}":
             continue
         status = item.get("status")
+        prior = rows.get(key, {})
+        details = {field: prior[field] for field in ("subject", "openDate", "openTime")
+                   if field in prior}
+        if item.get("subject"):
+            details["subject"] = item["subject"][:240]
+        if opening := parse_deadline(item.get("opening")):
+            details["openDate"], details["openTime"] = opening
         if status == "completed" and key in rows:
-            rows[key] = {**rows[key], "completed": True}
+            rows[key] = {**rows[key], **details, "completed": True}
             continue
         if status not in ("pending", "unknown"):
             continue
         due = parse_deadline(item.get("deadline"))
         if not due:
             skipped += bool(item.get("deadline"))
+            if prior and details:
+                rows[key] = {**prior, **details}
             continue
         date, clock = due
         rows[key] = {
             "key": key, "title": (item.get("label") or key)[:240],
             "date": date, "time": clock, "url": item["url"], "completed": False,
+            **details,
         }
     return list(rows.values()), skipped
 
@@ -128,10 +139,18 @@ def merge_schedule(previous, update):
     return {"key": SCHEDULE_KEY, "kind": "ruz-schedule", "weeks": weeks}
 
 
-def publish(snapshot_path, schedule_path=None):
+def merge_grades(previous, update):
+    if update is None:
+        return previous
+    portals = {**(previous or {}).get("portals", {}), **update}
+    return {"key": GRADES_KEY, "portals": portals}
+
+
+def publish(snapshot_path, schedule_path=None, grades_path=None):
+    grade_updates = json.loads(grades_path.read_text(encoding='utf-8')) if grades_path and grades_path.is_file() else None
     snapshot = json.loads(snapshot_path.read_text(encoding="utf-8")) if snapshot_path and snapshot_path.is_file() else None
     schedule = json.loads(schedule_path.read_text(encoding="utf-8")) if schedule_path and schedule_path.is_file() else None
-    if snapshot is None and schedule is None:
+    if snapshot is None and schedule is None and not grade_updates:
         raise RuntimeError("Нет успешных снимков дедлайнов или расписания для синхронизации.")
     if snapshot is not None and not isinstance(snapshot, dict):
         raise RuntimeError("Некорректный снимок PolytechBot.")
@@ -149,11 +168,13 @@ def publish(snapshot_path, schedule_path=None):
     if saved and saved["fields"]["botUid"]["stringValue"] == bot_uid:
         previous = json.loads(saved["fields"]["snapshot"]["stringValue"])
     prior_schedule = next((row for row in previous if row["key"] == SCHEDULE_KEY), None)
-    rows = [row for row in previous if row["key"] != SCHEDULE_KEY]
+    grades = next((row for row in previous if row["key"] == GRADES_KEY), None)
+    grades = merge_grades(grades, grade_updates)
+    rows = [row for row in previous if row["key"] not in (SCHEDULE_KEY, GRADES_KEY)]
     if snapshot is not None:
         rows, skipped = merge(snapshot, rows)
     schedule_row = merge_schedule(prior_schedule, schedule)
-    payload = [*rows, schedule_row] if schedule_row is not None else rows
+    payload = [*rows, *(row for row in (schedule_row, grades) if row is not None)]
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(encoded.encode("utf-8")) > 200_000:
         raise RuntimeError("Данные PolytechBot превышают лимит Absurd.")
@@ -177,6 +198,7 @@ def main():
     sender = sub.add_parser("publish")
     sender.add_argument("snapshot", type=Path, nargs="?")
     sender.add_argument("--schedule", type=Path)
+    sender.add_argument("--grades", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "register":
@@ -184,7 +206,7 @@ def main():
                 parser.exit(1, "Регистрацию запускай только локально.\n")
             register()
         else:
-            publish(args.snapshot, args.schedule)
+            publish(args.snapshot, args.schedule, args.grades)
     except (RuntimeError, KeyError, ValueError, OSError) as error:
         message = str(error) if isinstance(error, RuntimeError) else "Некорректные данные синхронизации."
         parser.exit(1, f"Absurd: {message}\n")
@@ -192,4 +214,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
