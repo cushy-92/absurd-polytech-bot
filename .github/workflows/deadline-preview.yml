@@ -2,7 +2,7 @@ name: Preview Moodle deadlines
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 12 * * *'
+    - cron: '0 3,15 * * *'
 
 permissions:
   contents: read
@@ -46,6 +46,7 @@ jobs:
         run: .venv/bin/python ruz_schedule.py
       - name: Read Moodle deadlines
         env:
+          ABSURD_GRADES_CURRENT: grades.json
           DEADLINE_PREVIOUS: previous-deadline/deadline-snapshot.json
           DEADLINE_CURRENT: deadline-snapshot.json
           SDO_IBSIB_USERNAME: ${{ secrets.SDO_USERNAME }}
@@ -75,10 +76,10 @@ jobs:
           fi
           test -n "$ABSURD_OWNER_UID"
           test -n "$ABSURD_BOT_REFRESH_TOKEN"
-          if [ ! -f deadline-snapshot.json ] && [ ! -f ruz-schedule.json ]; then
+          if [ ! -f deadline-snapshot.json ] && [ ! -f ruz-schedule.json ] && [ ! -f grades.json ]; then
             echo "No successful source snapshot to sync."
             exit 0
           fi
-          .venv/bin/python absurd_sync.py publish deadline-snapshot.json --schedule ruz-schedule.json
+          .venv/bin/python absurd_sync.py publish deadline-snapshot.json --schedule ruz-schedule.json --grades grades.json
 
 
